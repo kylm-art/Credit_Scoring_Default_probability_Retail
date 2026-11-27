@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 from IPython.display import HTML, display
 from itables import show
-
+import matplotlib.pyplot as plt
 
 
 #fonction d'affichage des tableaux
@@ -769,64 +769,256 @@ def extraire_anomalies(df: pd.DataFrame,
     lignes = pd.concat([indicateurs.reset_index(), d.loc[indicateurs.index].reset_index(drop=True)], axis=1)
     return detail, lignes.sort_values("nb anomalies", ascending=False, kind="stable").reset_index(drop=True)
 
-def nettoyer(df: pd.DataFrame,
-             sentinelles: Optional[dict[str, list]] = None,
-             bornes: Optional[dict[str, tuple[float, float]]] = None,
-             supprimer_doublons: bool = True) -> tuple[pd.DataFrame, pd.DataFrame]:
+def recoder_sentinelles(df, sentinelles):
     """
-    Applique le nettoyage déterministe : doublons, sentinelles en NA, valeurs hors bornes en NA.
+    Remplace par NA les valeurs sentinelles déclarées, variable par variable.
 
-    Chaque règle est fixée à l'avance (dictionnaire des données, validation métier) et ne
-    dépend d'aucune statistique de l'échantillon. La même fonction, avec les mêmes arguments,
-    s'applique donc à n'importe quelle table : base entière, train, test, OOT, production.
+    Les valeurs à recoder sont fixées à l'avance (dictionnaire des données, validation métier),
+    jamais déduites d'une statistique de l'échantillon : la même fonction, avec le même
+    dictionnaire, s'applique donc telle quelle au train, au test et à l'OOT.
 
     Paramètres
     ----------
     df : pd.DataFrame
-        Table à nettoyer (non modifiée).
-    sentinelles : dict[str, list], optionnel
-        `{variable: [valeurs]}` à remplacer par NA (par exemple `{"AGE_PP_EN_MOIS": [999]}`).
-    bornes : dict[str, tuple[float, float]], optionnel
-        `{variable: (minimum, maximum)}` ; les valeurs en dehors de l'intervalle fermé
-        deviennent NA (erreurs de saisie avérées, par exemple un âge de 150 ans).
-    supprimer_doublons : bool, défaut True
-        Supprime les lignes entièrement identiques (première occurrence conservée).
+        Table à traiter (non modifiée).
+    sentinelles : dict[str, list]
+        `{variable: [valeurs]}` à remplacer par NA, par exemple `{"NB_CCT_PRO_med": [999]}`.
 
     Retourne
     --------
     tuple[pd.DataFrame, pd.DataFrame]
-        - la table nettoyée ;
-        - le journal des modifications (`règle`, `variable`, `nb lignes`), à reprendre dans
-          le rapport.
+        - la table recodée (copie) ;
+        - le journal (`variable`, `valeurs`, `nb lignes`, `remarque`), à reprendre dans le rapport.
 
     Remarques
     ---------
-    - Les sentinelles sont appliquées avant les bornes.
-    - Les NA créés sont conservés tels quels : le cours les traite comme une modalité
-      « missing » à la discrétisation, sans imputation.
-    - Les variables absentes de `df` sont ignorées et signalées dans le journal.
-    - Utiliser les mêmes dictionnaires que ceux déclarés à `controler_qualite`
-      (`sentinelles_connues`) pour que ce qui est signalé « traité » soit réellement recodé.
+    - Les NA créés sont conservés : ils deviendront une modalité « manquant » à la
+      discrétisation, sans imputation.
+    - Une variable absente de `df` est signalée dans le journal, sans erreur.
+    - Une colonne entière qui reçoit un NA devient décimale : c'est normal.
     """
-    out = df.copy()
+    sortie = df.copy()
     journal = []
-    if supprimer_doublons:
-        n = int(out.duplicated().sum())
-        out = out.drop_duplicates().reset_index(drop=True)
-        journal.append({"règle": "lignes entièrement identiques supprimées", "variable": "(toutes)", "nb lignes": n})
-    for col, vals in (sentinelles or {}).items():
-        if col not in out:
-            journal.append({"règle": "variable absente (sentinelle ignorée)", "variable": col, "nb lignes": 0})
+    for variable, valeurs in sentinelles.items():
+        if variable not in sortie:
+            journal.append({"variable": variable, "valeurs": valeurs, "nb lignes": 0, "remarque": "variable absente"})
             continue
-        n = int(out[col].isin(vals).sum())
-        out[col] = out[col].replace(vals, np.nan)
-        journal.append({"règle": f"sentinelle {vals} -> NA", "variable": col, "nb lignes": n})
-    for col, (borne_min, borne_max) in (bornes or {}).items():
-        if col not in out:
-            journal.append({"règle": "variable absente (bornes ignorées)", "variable": col, "nb lignes": 0})
-            continue
-        hors = (out[col] < borne_min) | (out[col] > borne_max)
-        out.loc[hors, col] = np.nan
-        journal.append({"règle": f"hors [{borne_min}, {borne_max}] -> NA", "variable": col, "nb lignes": int(hors.sum())})
-    return out, pd.DataFrame(journal, columns=["règle", "variable", "nb lignes"])
+        est_sentinelle = sortie[variable].isin(valeurs)
+        sortie[variable] = sortie[variable].mask(est_sentinelle)
+        journal.append({"variable": variable, "valeurs": valeurs, "nb lignes": int(est_sentinelle.sum()), "remarque": ""})
+    return sortie, pd.DataFrame(journal, columns=["variable", "valeurs", "nb lignes", "remarque"])
 
+def distribution_famille(df, var_base, valeurs_suspectes=()):
+    """
+    Trace la distribution d'une variable et de ses versions `_min`, `_max`, `_med`, pour juger
+    si une valeur douteuse (99, 999, -1...) est normale ou si c'est un code « donnée absente ».
+
+    Paramètres
+    ----------
+    df : pd.DataFrame
+        Table à analyser (le train, pour rester cohérent avec le reste du travail).
+    var_base : str
+        Nom de la variable. Sont tracées `var_base`, `var_base_min`, `var_base_max`,
+        `var_base_med` quand elles existent ; un nom complet comme
+        `NBJ_ARR_SS_max_Mm10_Mm12` donne donc cette seule variable.
+    valeurs_suspectes : Iterable, optionnel
+        Valeurs à surveiller, par exemple `[99, 999]` : tracées en rouge.
+
+    Retourne
+    --------
+    None
+        La fonction affiche un graphique par variable, deux par ligne. Le titre de chaque
+        graphique rappelle le % de NA, le minimum, le maximum et le nombre de lignes à valeur
+        suspecte.
+
+    Remarques
+    ---------
+    - Moins de 30 valeurs distinctes : un bâton par valeur, à sa vraie position (un 99 isolé
+      se voit loin des autres) ; sinon un histogramme.
+    - L'axe vertical est logarithmique : une valeur rare reste visible à côté d'une valeur
+      très fréquente.
+    - Une valeur est « normale » si elle prolonge la distribution des autres ; elle est
+      suspecte si elle est isolée et ronde (99, 999, 9999). Confirmer avec le dictionnaire.
+    - Les variables non numériques sont ignorées. Lève `KeyError` si rien n'est à tracer.
+    """
+    colonnes = [var_base + s for s in ("", "_min", "_max", "_med")
+                if var_base + s in df.columns and pd.api.types.is_numeric_dtype(df[var_base + s])]
+    if not colonnes:
+        raise KeyError(f"Aucune colonne numérique trouvée pour « {var_base} »")
+    suspectes = list(valeurs_suspectes)
+
+    n_colonnes = min(2, len(colonnes))
+    n_lignes = -(-len(colonnes) // n_colonnes)
+    fig, axes = plt.subplots(n_lignes, n_colonnes, figsize=(6 * n_colonnes, 3 * n_lignes), squeeze=False)
+    for ax, c in zip(axes.ravel(), colonnes):
+        v = df[c].dropna()
+        if v.nunique() <= 30:                           # peu de valeurs : un bâton par valeur
+            comptes = v.value_counts().sort_index()
+            x = comptes.index.to_numpy(dtype=float)
+            largeur = max(0.8 * (np.diff(x).min() if len(x) > 1 else 1), (x.max() - x.min()) / 100)
+            ax.bar(x, comptes.values, width=largeur,
+                   color=["#c0392b" if val in suspectes else "#4c72b0" for val in comptes.index])
+        else:                                           # beaucoup de valeurs : histogramme
+            ax.hist(v, bins=40, color="#4c72b0")
+            for x in suspectes:
+                if (v == x).any():
+                    ax.axvline(x, color="#c0392b", linewidth=1.5)
+        ax.set_yscale("log")
+        ax.set_title(f"{c} | NA {df[c].isna().mean() * 100:.1f} % | min {v.min():g} | max {v.max():g} "
+                     f"| suspectes {int(v.isin(suspectes).sum())}", fontsize=8)
+    for ax in axes.ravel()[len(colonnes):]:
+        ax.axis("off")
+    fig.tight_layout()
+    plt.show()
+
+
+def diagnostiquer_quasi_constantes(df, seuil_quasi_constante=0.95, min_modalites=2, max_modalites=6,
+                                   variables_qualitatives=(), colonnes_ignorees=(), na_comme_modalite=True,
+                                   cible=None):
+    """
+    Repère les variables quasi constantes et les variables à faible cardinalité.
+
+    Groupe 1 (quasi-constantes) : une seule modalité représente au moins `seuil_quasi_constante`
+    des observations.
+    Groupe 2 (faible cardinalité) : entre `min_modalites` et `max_modalites` modalités distinctes.
+    Une variable peut appartenir aux deux groupes.
+
+    Par défaut, les valeurs manquantes (NA) sont comptées comme une modalité à part entière,
+    notée "missing" (cohérent avec leur traitement à la discrétisation). Elles entrent donc dans
+    n_unique, dans la modalité dominante et dans le dénominateur des pourcentages.
+
+    Paramètres
+    ----------
+    df : pd.DataFrame
+        Table à analyser (non modifiée). Un seul `value_counts` par colonne : aucune
+        distribution complète n'est conservée ni affichée.
+    seuil_quasi_constante : float, défaut 0.95
+        Part minimale (entre 0 et 1) de la modalité dominante.
+    min_modalites, max_modalites : int, défaut 2 et 6
+        Bornes (incluses) du nombre de modalités distinctes du groupe 2.
+    variables_qualitatives : Iterable[str], optionnel
+        Variables numériques à traiter comme qualitatives (codes, flags).
+    colonnes_ignorees : Iterable[str], optionnel
+        Colonnes à ne pas analyser (identifiant, date).
+    na_comme_modalite : bool, défaut True
+        True : NA = modalité "missing". False : NA exclus du calcul (anciennes règles ; les
+        variables entièrement vides sont alors exclues).
+    cible : str, optionnel
+        Nom de la cible binaire (0/1). Si elle est fournie, ajoute pour chaque variable :
+        lignes hors dominante, défauts hors dominante, défauts attendus hors dominante (si la
+        variable était sans lien avec la cible) et taux de défaut hors dominante. La cible est
+        exclue de l'analyse.
+
+    Retourne
+    --------
+    tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]
+        - quasi_constantes : variables du groupe 1, triées par % dominante décroissant ;
+        - faible_cardinalite : variables du groupe 2, triées par nombre de modalités ;
+        - dans_les_deux : variables des deux groupes ;
+        - synthese : nombre de variables par catégorie.
+        Colonnes des tableaux : `variable`, `type` (quantitative, qualitative ou date),
+        `n_unique`, `modalité dominante`, `effectif dominant`, `% dominante`, `% NA`
+        (+ les 4 colonnes liées à la cible si `cible` est fournie).
+
+    Remarques
+    ---------
+    - Une variable constante (une seule valeur) est quasi constante à 100 %. Une variable
+      entièrement vide l'est aussi (dominante = "missing") ; elle est comptée à part dans la synthèse.
+    - Les % sont en pourcentage (pas en fraction). `% NA` est toujours affiché pour repérer
+      les cas où "missing" est la modalité dominante.
+    - "Défauts attendus" = nombre total de défauts × part des lignes hors dominante. Seuls les
+      écarts nets entre observé et attendu sont informatifs (peu de défauts : pas de test).
+    - Fonction descriptive : elle ne décide rien. À appliquer au train.
+    """
+    qualitatives = set(variables_qualitatives)
+    ignorees = set(colonnes_ignorees) | ({cible} if cible else set())
+    if cible:
+        y = df[cible]
+        n_defauts, n_total = y.sum(), len(y)
+    lignes, n_analysees, n_vides = [], 0, 0
+    for c in df.columns:
+        if c in ignorees:
+            continue
+        s = df[c]
+        n_analysees += 1
+        comptes = s.value_counts(dropna=not na_comme_modalite)   # trié par effectif décroissant
+        if s.isna().all():
+            n_vides += 1
+        if comptes.empty:                                        # vide, NA exclus
+            continue
+        if pd.api.types.is_datetime64_any_dtype(s):
+            genre = "date"
+        elif pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s) and c not in qualitatives:
+            genre = "quantitative"
+        else:
+            genre = "qualitative"
+        dominante = comptes.index[0]
+        ligne = {"variable": c, "type": genre, "n_unique": len(comptes),
+                 "modalité dominante": "missing" if pd.isna(dominante) else dominante,
+                 "effectif dominant": int(comptes.iloc[0]),
+                 "% dominante": round(comptes.iloc[0] / comptes.sum() * 100, 2),
+                 "% NA": round(s.isna().mean() * 100, 2)}
+        if cible:
+            en_dominante = s.isna() if pd.isna(dominante) else s.eq(dominante)
+            hors = ~en_dominante if na_comme_modalite else (~en_dominante & s.notna())
+            n_hors = int(hors.sum())
+            d_hors = int(y[hors].sum())
+            ligne.update({"lignes hors dominante": n_hors,
+                          "défauts hors dominante": d_hors,
+                          "défauts attendus hors dominante": round(n_defauts * n_hors / n_total, 2),
+                          "taux défaut hors dominante (%)": round(d_hors / n_hors * 100, 2) if n_hors else np.nan})
+        lignes.append(ligne)
+    colonnes = ["variable", "type", "n_unique", "modalité dominante", "effectif dominant",
+                "% dominante", "% NA"]
+    if cible:
+        colonnes += ["lignes hors dominante", "défauts hors dominante",
+                     "défauts attendus hors dominante", "taux défaut hors dominante (%)"]
+    tout = pd.DataFrame(lignes, columns=colonnes)
+    tout["modalité dominante"] = tout["modalité dominante"].astype(object)
+
+    groupe_1 = tout["% dominante"] >= seuil_quasi_constante * 100
+    groupe_2 = tout["n_unique"].between(min_modalites, max_modalites)
+    quasi_constantes = (tout[groupe_1].assign(faible_cardinalite=groupe_2[groupe_1])
+                        .sort_values("% dominante", ascending=False).reset_index(drop=True))
+    faible_cardinalite = (tout[groupe_2].assign(quasi_constante=groupe_1[groupe_2])
+                          .sort_values(["n_unique", "% dominante"], ascending=[True, False]).reset_index(drop=True))
+    dans_les_deux = (tout[groupe_1 & groupe_2].sort_values("% dominante", ascending=False)
+                     .reset_index(drop=True))
+    synthese = pd.DataFrame({
+        "catégorie": ["variables analysées", "dont entièrement vides", "quasi-constantes (groupe 1)",
+                      "faible cardinalité (groupe 2)", "dans les deux groupes",
+                      "à examiner (groupe 1 ou 2, sans doublon)"],
+        "nombre": [n_analysees, n_vides, int(groupe_1.sum()), int(groupe_2.sum()),
+                   int((groupe_1 & groupe_2).sum()), int((groupe_1 | groupe_2).sum())]})
+    return quasi_constantes, faible_cardinalite, dans_les_deux, synthese
+
+
+def modalites_fragiles(df, variables, cible, seuil_rare_pct=5.0):
+    """
+    Pour des variables à faible cardinalité, liste uniquement les modalités fragiles :
+    - rare : moins de `seuil_rare_pct` % des lignes ;
+    - sans défaut : aucun défaut (le WoE n'est pas défini).
+    NA = modalité "missing". Aucune distribution complète n'est affichée.
+
+    Retourne (modalités fragiles, résumé par variable).
+    """
+    n, n_def = len(df), df[cible].sum()
+    y = df[cible]
+    detail, resume = [], []
+    for v in variables:
+        s = df[v].astype(object).where(df[v].notna(), "missing")
+        g = pd.DataFrame({"m": s, "y": y}).groupby("m", sort=False)["y"].agg(["size", "sum"])
+        g["% lignes"] = (g["size"] / n * 100).round(2)
+        g["rare"] = g["% lignes"] < seuil_rare_pct
+        g["sans défaut"] = g["sum"] == 0
+        fragiles = g[g["rare"] | g["sans défaut"]]
+        for m, r in fragiles.iterrows():
+            detail.append({"variable": v, "modalité": m, "lignes": int(r["size"]),
+                           "% lignes": r["% lignes"], "défauts": int(r["sum"]),
+                           "taux défaut (%)": round(r["sum"] / r["size"] * 100, 2),
+                           "rare": r["rare"], "sans défaut": r["sans défaut"]})
+        resume.append({"variable": v, "n modalités": len(g), "n fragiles": len(fragiles),
+                       "défauts dans les fragiles": int(fragiles["sum"].sum())})
+    return (pd.DataFrame(detail, columns=["variable", "modalité", "lignes", "% lignes", "défauts",
+                                          "taux défaut (%)", "rare", "sans défaut"]),
+            pd.DataFrame(resume))
